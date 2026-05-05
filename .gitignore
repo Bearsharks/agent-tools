@@ -1,0 +1,13 @@
+/mem
+
+# macOS metadata
+.DS_Store
+**/.DS_Store
+
+# Local agent/plugin state
+.agents/
+plugins/
+.lmt/
+
+# Local Milvus Server data. Keep compose files, ignore runtime volumes.
+infra/milvus/volumes/

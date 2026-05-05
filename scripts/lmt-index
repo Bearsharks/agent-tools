@@ -1,0 +1,223 @@
+#!/usr/bin/env python3
+"""Index markdown docs into memsearch with generated ext_ metadata.
+
+This script intentionally lives outside memsearch. It keeps the upstream
+memsearch CLI unchanged and uses the Python API extension point instead.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import hashlib
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+MEM_SRC = REPO_ROOT / "mem" / "src"
+if str(MEM_SRC) not in sys.path:
+    sys.path.insert(0, str(MEM_SRC))
+
+MARKDOWN_EXTENSIONS = {".md", ".markdown"}
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Generate ext_ metadata and index markdown docs with memsearch.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    parser.add_argument("paths", nargs="+", help="Markdown files or directories to index.")
+    parser.add_argument("--force", action="store_true", help="Always force a full re-index.")
+    parser.add_argument("--metadata-out", default=".lmt/metadata.json", help="Generated metadata snapshot path.")
+    parser.add_argument("--hash-file", default=".lmt/metadata.sha256", help="Last metadata hash path.")
+    parser.add_argument("--doc-type", default="markdown", help="Value for ext_doc_type.")
+    parser.add_argument("--space", default="", help="Value for ext_space. Defaults to first root directory name.")
+    parser.add_argument("--collection", default=None, help="Override memsearch Milvus collection.")
+    parser.add_argument("--milvus-uri", default=None, help="Override memsearch Milvus URI.")
+    parser.add_argument("--provider", default=None, help="Override embedding provider.")
+    parser.add_argument("--model", default=None, help="Override embedding model.")
+    parser.add_argument("--dry-run", action="store_true", help="Write metadata and print mode without indexing.")
+    return parser.parse_args()
+
+
+def iter_markdown_files(paths: list[str]) -> list[Path]:
+    files: list[Path] = []
+    seen: set[str] = set()
+    for raw_path in paths:
+        root = Path(raw_path).expanduser().resolve()
+        if root.is_file():
+            candidates = [root]
+        elif root.is_dir():
+            candidates = [
+                path
+                for path in root.rglob("*")
+                if path.is_file() and not any(part.startswith(".") for part in path.relative_to(root).parts)
+            ]
+        else:
+            raise SystemExit(f"Path does not exist: {raw_path}")
+
+        for candidate in candidates:
+            if candidate.suffix.lower() not in MARKDOWN_EXTENSIONS:
+                continue
+            resolved = candidate.resolve()
+            key = str(resolved)
+            if key in seen:
+                continue
+            seen.add(key)
+            files.append(resolved)
+    return sorted(files)
+
+
+def choose_base_root(paths: list[str]) -> Path:
+    first = Path(paths[0]).expanduser().resolve()
+    return first if first.is_dir() else first.parent
+
+
+def relative_id(path: Path, base_root: Path) -> str:
+    try:
+        return path.relative_to(base_root).as_posix()
+    except ValueError:
+        return path.name
+
+
+def first_heading(path: Path) -> str:
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if stripped.startswith("#"):
+                return stripped.lstrip("#").strip()
+    except UnicodeDecodeError:
+        return ""
+    return ""
+
+
+def build_metadata(paths: list[str], *, doc_type: str, space: str) -> dict[str, dict[str, Any]]:
+    base_root = choose_base_root(paths)
+    effective_space = space or base_root.name
+    metadata: dict[str, dict[str, Any]] = {}
+    for path in iter_markdown_files(paths):
+        rel = relative_id(path, base_root)
+        stat = path.stat()
+        record: dict[str, Any] = {
+            "ext_doc_id": hashlib.sha256(rel.encode("utf-8")).hexdigest()[:16],
+            "ext_doc_path": rel,
+            "ext_doc_type": doc_type,
+            "ext_space": effective_space,
+            "ext_updated_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat(),
+        }
+        title = first_heading(path)
+        if title:
+            record["ext_title"] = title
+        metadata[str(path)] = record
+    return metadata
+
+
+def canonical_json(data: dict[str, dict[str, Any]]) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def read_previous_hash(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return ""
+
+
+def write_metadata(path: Path, content: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding="utf-8")
+
+
+def write_hash(path: Path, digest: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(digest + "\n", encoding="utf-8")
+
+
+def memsearch_kwargs(args: argparse.Namespace) -> dict[str, Any]:
+    from memsearch.config import resolve_config
+
+    overrides: dict[str, Any] = {}
+    if args.provider is not None or args.model is not None:
+        overrides["embedding"] = {}
+        if args.provider is not None:
+            overrides["embedding"]["provider"] = args.provider
+        if args.model is not None:
+            overrides["embedding"]["model"] = args.model
+    if args.collection is not None or args.milvus_uri is not None:
+        overrides["milvus"] = {}
+        if args.collection is not None:
+            overrides["milvus"]["collection"] = args.collection
+        if args.milvus_uri is not None:
+            overrides["milvus"]["uri"] = args.milvus_uri
+
+    cfg = resolve_config(overrides)
+    return {
+        "embedding_provider": cfg.embedding.provider,
+        "embedding_model": cfg.embedding.model or None,
+        "embedding_batch_size": cfg.embedding.batch_size,
+        "embedding_base_url": cfg.embedding.base_url or None,
+        "embedding_api_key": cfg.embedding.api_key or None,
+        "milvus_uri": cfg.milvus.uri,
+        "milvus_token": cfg.milvus.token or None,
+        "collection": cfg.milvus.collection,
+        "max_chunk_size": cfg.chunking.max_chunk_size,
+        "overlap_lines": cfg.chunking.overlap_lines,
+        "reranker_model": cfg.reranker.model,
+    }
+
+
+async def run_index(args: argparse.Namespace, metadata: dict[str, dict[str, Any]], *, force: bool) -> int:
+    from memsearch import MemSearch
+
+    def metadata_provider(path: Path) -> dict[str, Any]:
+        return metadata.get(str(path.expanduser().resolve()), {})
+
+    mem = MemSearch(
+        [str(Path(path).expanduser().resolve()) for path in args.paths],
+        **memsearch_kwargs(args),
+        metadata_provider=metadata_provider,
+    )
+    try:
+        indexed = await mem.index(force=force)
+        mem.store._client.flush(collection_name=mem.store._collection)
+        return indexed
+    finally:
+        mem.close()
+
+
+def main() -> int:
+    args = parse_args()
+    metadata_out = Path(args.metadata_out).expanduser()
+    hash_file = Path(args.hash_file).expanduser()
+
+    metadata = build_metadata(args.paths, doc_type=args.doc_type, space=args.space)
+    metadata_text = canonical_json(metadata)
+    metadata_hash = sha256_text(metadata_text)
+    previous_hash = read_previous_hash(hash_file)
+    metadata_changed = metadata_hash != previous_hash
+    effective_force = args.force or metadata_changed
+
+    write_metadata(metadata_out, metadata_text)
+
+    reason = "forced by --force" if args.force else "metadata changed" if metadata_changed else "metadata unchanged"
+    print(f"[lmt-index] wrote {metadata_out} ({len(metadata)} files)")
+    print(f"[lmt-index] mode: {'force' if effective_force else 'incremental'} ({reason})")
+
+    if args.dry_run:
+        return 0
+
+    indexed = asyncio.run(run_index(args, metadata, force=effective_force))
+    write_hash(hash_file, metadata_hash)
+    print(f"[lmt-index] indexed {indexed} chunks")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
